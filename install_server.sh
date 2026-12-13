@@ -329,8 +329,11 @@ for n in \$(seq "\$TUN_NUM_START" "\$TUN_NUM_END"); do
   dev="\${TUN_PREFIX}\${n}"
   calc_pair_ips "\$offset"
 
+  if ip link show "\$dev" >/dev/null 2>&1 && ! ip tuntap show | grep "^\$dev:" | grep -q "user "; then
+    ip link del "\$dev"
+  fi
   if ! ip link show "\$dev" >/dev/null 2>&1; then
-    ip tuntap add dev "\$dev" mode tun
+    ip tuntap add dev "\$dev" mode tun user "$SYSTEM_USER" group "$SYSTEM_GROUP"
   fi
 
   ip addr flush dev "\$dev" || true
