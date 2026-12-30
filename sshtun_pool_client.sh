@@ -13,6 +13,13 @@ IFS=$'\n\t'
 #   - via-routes: prefixes forwarded through THIRD-PARTY tunnel interfaces
 #     (OpenVPN tun0 etc.) — auto-detected from main table + manual
 #     routes-via.txt; makes sshtun coexist with OpenVPN split-tunnel
+#   - waits for gateway readiness on start: during network flap the default
+#     route exists before the interface gets its IPv4 address, and route
+#     application used to fail with 'Nexthop has invalid gateway'
+#   - gateway cover route: a scope-link /32 to the default gateway in the
+#     policy table, so via-routes survive a missing connected route in main
+#     (NetworkManager flap leaves the address with noprefixroute but drops
+#     the prefix route — kernel then rejects via-routes in non-main tables)
 #   - policy routing (Tailscale-style): routes live in dedicated tables
 #     (POLICY_TABLE_DIRECT/POLICY_TABLE_TUN), main table stays untouched
 #   - big route lists (country/AS CIDRs) are applied via ip -batch
@@ -325,6 +332,43 @@ detect_default_route() {
   [[ -n "$DEFAULT_DEV" ]] || die "Cannot detect default route device"
 }
 
+# Готовность шлюза после флапа/пробуждения сети. В окне переподключения
+# (провод->wifi, реконнект NetworkManager) default-маршрут уже существует,
+# а IPv4-адрес на интерфейсе ещё не назначен: маршрутизация через шлюз
+# падает «Nexthop has invalid gateway», и старт умирал посреди set -e,
+# гоняя systemd restart-цикл по мёртвым окнам. Ждём, пока шлюз реально
+# резолвится через DEFAULT_DEV, ПЕРЕЧИТЫВАЯ default route: за время
+# ожидания сеть могла смениться полностью (другой шлюз/интерфейс).
+GATEWAY_READY_TIMEOUT="${GATEWAY_READY_TIMEOUT:-30}"
+wait_gateway_ready() {
+  local tries=0
+  while (( tries < GATEWAY_READY_TIMEOUT )); do
+    local routes="" gw="" dev=""
+    routes="$(ip -4 route show default 2>/dev/null)" || true
+    if [[ -n "$routes" ]]; then
+      DEFAULT_ROUTE="$(awk 'NR==1{print; exit}' <<<"$routes")"
+      gw="$(awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}' <<<"$DEFAULT_ROUTE")"
+      dev="$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$DEFAULT_ROUTE")"
+      if [[ -n "$dev" ]]; then
+        if [[ -n "$gw" ]]; then
+          if ip -4 route get "$gw" 2>/dev/null | grep -q "dev $dev"; then
+            DEFAULT_GW="$gw"; DEFAULT_DEV="$dev"
+            return 0
+          fi
+        elif ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet .* scope global'; then
+          # default без шлюза (on-link): достаточно адреса на интерфейсе
+          DEFAULT_GW=""; DEFAULT_DEV="$dev"
+          return 0
+        fi
+      fi
+    fi
+    (( tries == 0 )) && log "Жду готовности сети (шлюз/адрес интерфейса), до ${GATEWAY_READY_TIMEOUT} с"
+    (( tries += 1 ))
+    sleep 1
+  done
+  return 1
+}
+
 add_direct_route() {
   local cidr="$1" table="${2:-$POLICY_TABLE_DIRECT}"
   if [[ -n "$DEFAULT_GW" ]]; then
@@ -427,8 +471,35 @@ apply_route_list() {
   done
 }
 
+# Покрытие шлюза в политической таблице. Ядро валидирует via-шлюз при
+# добавлении маршрута в НЕ-main таблицу: шлюз должен резолвиться маршрутом
+# именно в ЭТОЙ таблице (обычно — connected-маршрутом LAN, который копирует
+# install_lan_route). Если connected-маршрут в main отсутствует (аномалия
+# NetworkManager после флапа: адрес на интерфейсе есть с noprefixroute,
+# а prefix-route 192.168.x.0/24 нет), копировать нечего и ПЕРВЫЙ же
+# via-маршрут падает «Nexthop has invalid gateway» — старт умирал посреди
+# set -e и systemd гонял restart-цикл. Scope-link /32 до шлюза не зависит
+# от main-таблицы и закрывает дыру; дальше via-маршруты встают на него.
+ensure_gateway_cover_route() {
+  [[ -n "${DEFAULT_GW:-}" && -n "${DEFAULT_DEV:-}" ]] || return 0
+  ip route replace "${DEFAULT_GW}/32" dev "$DEFAULT_DEV" \
+    table "$POLICY_TABLE_DIRECT" 2>/dev/null || true
+}
+
 add_server_bypass_route() {
-  add_direct_route "${SERVER_REAL_IP}/32"
+  # 3 попытки: между готовностью шлюза и применением маршрута сеть может
+  # дёрнуться ещё раз — без bypass-роута ssh-поток уйдёт в туннель-петлю.
+  local tries=0
+  while ! add_direct_route "${SERVER_REAL_IP}/32" 2>/dev/null; do
+    (( tries += 1 ))
+    if (( tries >= 3 )); then
+      die "Не применяется bypass-маршрут до сервера ${SERVER_REAL_IP}/32 через ${DEFAULT_GW:-?} ${DEFAULT_DEV:-?}"
+    fi
+    log "Bypass-маршрут не встал, жду сеть (попытка $((tries + 1))/3)"
+    sleep 1
+    wait_gateway_ready >/dev/null 2>&1 || true
+    ensure_gateway_cover_route
+  done
 }
 
 write_state() {
@@ -1207,6 +1278,10 @@ configure_client_routes() {
   # LAN connected route — иначе локалка уйдёт в туннель (main перекрыта
   # правилами). Фиксируется на момент старта; при смене сети — restart.
   install_lan_route
+  # До ssh-подключения: bypass /32 до сервера + покрытие шлюза в таблице
+  # (без него via-маршруты падают «Nexthop has invalid gateway», если
+  # connected-маршрут LAN в main отсутствует).
+  ensure_gateway_cover_route
   # SSH до сервера не должен попасть в туннель (правила уже активны).
   add_policy_bypass_route
 
@@ -1363,6 +1438,9 @@ start_vpn() {
   [[ -n "$SERVER_REAL_IP" ]] || die "Cannot resolve IPv4 for host: $HOST"
 
   detect_default_route
+  if ! wait_gateway_ready; then
+    die "Сеть не готова ${GATEWAY_READY_TIMEOUT} с (шлюз ${DEFAULT_GW:-?} недоступен через ${DEFAULT_DEV:-?})"
+  fi
   log "Default route: ${DEFAULT_ROUTE}"
   log "Server real IP: ${SERVER_REAL_IP}"
   if [[ "$SSH_BATCH_MODE" == "yes" ]]; then
@@ -1375,6 +1453,7 @@ start_vpn() {
   else
     log "Remote setup mode: disabled (server must already configure tun IP/NAT externally)"
   fi
+  ensure_gateway_cover_route
   add_server_bypass_route
   ensure_key_available
 
