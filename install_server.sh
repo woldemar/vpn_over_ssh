@@ -113,9 +113,19 @@ setup_congestion_control() {
   [[ "$avail" == *" $cc "* ]] \
     || die "Алгоритм '$cc' недоступен в ядре (доступны:$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null))"
 
-  printf '# vpn_over_ssh: выбранный алгоритм управления конгестией TCP\n# (установлено install_server.sh; удалите файл для отката к системному дефолту)\nnet.ipv4.tcp_congestion_control=%s\n' "$cc" > "$CC_SYSCTL_FILE"
+  local qdisc=""
+  if [[ "$cc" == "bbr" ]]; then
+    # BBR полагается на pacing: без fq он работает в режиме LSQ с хуже
+    # результатом на потерях. Включаем fq только вместе с bbr.
+    qdisc="net.core.default_qdisc=fq"
+  fi
+  printf '# vpn_over_ssh: выбранный алгоритм управления конгестией TCP\n# (установлено install_server.sh; удалите файл для отката к системному дефолту)\nnet.ipv4.tcp_congestion_control=%s\n%s\n' \
+    "$cc" "$qdisc" > "$CC_SYSCTL_FILE"
   sysctl -p "$CC_SYSCTL_FILE" >/dev/null
   log "net.ipv4.tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control) (файл: $CC_SYSCTL_FILE)"
+  if [[ -n "$qdisc" ]]; then
+    log "net.core.default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '?')"
+  fi
 }
 
 install_deps() {
